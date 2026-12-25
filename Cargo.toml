@@ -10,3 +10,6 @@ repository = "https://github.com/arozoid/rparted"
 anyhow = "1"
 serde_json = "1"
 libc = "0.2"
+
+[profile.release]
+strip = true

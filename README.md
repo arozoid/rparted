@@ -28,9 +28,13 @@ It is a Rust port of the `rparted` script from [`rstl.sway`](https://github.com/
 cargo build --release
 ```
 
+A prebuilt x86-64 Linux binary is also included in `bin/rparted` (and attached to releases).
+
 ## Run
 
 ```sh
+./bin/rparted
+# or
 ./target/release/rparted
 ```
 
