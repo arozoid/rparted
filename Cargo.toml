@@ -1,0 +1,12 @@
+[package]
+name = "rparted"
+version = "0.1.0"
+edition = "2024"
+description = "ratl-based partition manager TUI (GParted-like) built in Rust"
+license = "MIT"
+repository = "https://github.com/arozoid/rparted"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+libc = "0.2"
