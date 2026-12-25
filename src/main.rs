@@ -109,8 +109,25 @@ struct Op {
     details: Value,
 }
 
-fn _mib(bytes: u64) -> f64 {
+fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn free_piece(start_mib: f64, end_mib: f64) -> Partition {
+    Partition {
+        num: None,
+        path: None,
+        _name: "unallocated".into(),
+        start_mib,
+        end_mib,
+        size_bytes: ((end_mib - start_mib) * 1024.0 * 1024.0).max(0.0) as u64,
+        fs: String::new(),
+        label: String::new(),
+        flags: vec![],
+        mounted: vec![],
+        kind: "free".into(),
+        partlabel: String::new(),
+    }
 }
 fn human(bytes: u64) -> String {
     let units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -416,30 +433,34 @@ impl App {
     fn ops_for(&self, path: &str) -> Vec<&Op> {
         self.pending.iter().filter(|o| o.device == path).collect()
     }
+    /// Apply queued operations to an in-memory view and recompute free space
+    /// so unallocated regions are always distinct pieces in the graph/table.
     fn apply_pending_view(&self, disk: &Disk) -> Vec<Partition> {
-        let mut parts = disk.parts.clone();
+        let mut parts: Vec<Partition> = disk
+            .parts
+            .iter()
+            .filter(|p| p.kind == "partition")
+            .cloned()
+            .collect();
         let ops: Vec<Op> = self
             .pending
             .iter()
             .filter(|o| o.device == disk.path)
             .cloned()
             .collect();
-        // mklabel clears
         if ops.iter().any(|o| o.kind == "mklabel") {
-            parts.retain(|p| p.kind != "partition");
+            parts.clear();
         }
         for op in &ops {
             match op.kind.as_str() {
                 "delete" => {
                     if let Some(n) = op.details.get("number").and_then(|x| x.as_u64()) {
-                        parts.retain(|p| !(p.kind == "partition" && p.num == Some(n as u32)));
+                        parts.retain(|p| p.num != Some(n as u32));
                     }
                 }
                 "format" => {
                     if let Some(n) = op.details.get("number").and_then(|x| x.as_u64())
-                        && let Some(p) = parts
-                            .iter_mut()
-                            .find(|p| p.kind == "partition" && p.num == Some(n as u32))
+                        && let Some(p) = parts.iter_mut().find(|p| p.num == Some(n as u32))
                     {
                         p.fs = op
                             .details
@@ -457,9 +478,7 @@ impl App {
                 }
                 "label" => {
                     if let Some(n) = op.details.get("number").and_then(|x| x.as_u64())
-                        && let Some(p) = parts
-                            .iter_mut()
-                            .find(|p| p.kind == "partition" && p.num == Some(n as u32))
+                        && let Some(p) = parts.iter_mut().find(|p| p.num == Some(n as u32))
                     {
                         p.partlabel = op
                             .details
@@ -471,9 +490,7 @@ impl App {
                 }
                 "flag" => {
                     if let Some(n) = op.details.get("number").and_then(|x| x.as_u64())
-                        && let Some(p) = parts
-                            .iter_mut()
-                            .find(|p| p.kind == "partition" && p.num == Some(n as u32))
+                        && let Some(p) = parts.iter_mut().find(|p| p.num == Some(n as u32))
                     {
                         let flag = op
                             .details
@@ -493,9 +510,7 @@ impl App {
                 }
                 "resize" => {
                     if let Some(n) = op.details.get("number").and_then(|x| x.as_u64())
-                        && let Some(p) = parts
-                            .iter_mut()
-                            .find(|p| p.kind == "partition" && p.num == Some(n as u32))
+                        && let Some(p) = parts.iter_mut().find(|p| p.num == Some(n as u32))
                     {
                         let s = op
                             .details
@@ -523,89 +538,54 @@ impl App {
                         .get("end_mib")
                         .and_then(|x| x.as_f64())
                         .unwrap_or(0.0);
-                    let fs = op
-                        .details
-                        .get("fs")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let label = op
-                        .details
-                        .get("label")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
                     let num = op
                         .details
                         .get("preview_number")
                         .and_then(|x| x.as_u64())
                         .unwrap_or(0) as u32;
-                    // cut free space
-                    let mut new_parts = vec![];
-                    for p in parts.into_iter() {
-                        if p.kind == "free" && s >= p.start_mib - 0.02 && e <= p.end_mib + 0.02 {
-                            if s - p.start_mib > 1.0 {
-                                new_parts.push(Partition {
-                                    kind: "free".into(),
-                                    num: None,
-                                    path: None,
-                                    _name: "unallocated".into(),
-                                    start_mib: p.start_mib,
-                                    end_mib: s,
-                                    size_bytes: (((s - p.start_mib) * 1024.0 * 1024.0) as u64),
-                                    fs: String::new(),
-                                    label: String::new(),
-                                    flags: vec![],
-                                    mounted: vec![],
-                                    partlabel: String::new(),
-                                });
-                            }
-                            new_parts.push(Partition {
-                                kind: "partition".into(),
-                                num: Some(num),
-                                path: Some(part_path_for(&disk.path, num)),
-                                _name: String::new(),
-                                start_mib: s,
-                                end_mib: e,
-                                size_bytes: (((e - s) * 1024.0 * 1024.0) as u64),
-                                fs: fs.clone(),
-                                label: label.clone(),
-                                flags: vec![],
-                                mounted: vec![],
-                                partlabel: String::new(),
-                            });
-                            if p.end_mib - e > 1.0 {
-                                new_parts.push(Partition {
-                                    kind: "free".into(),
-                                    num: None,
-                                    path: None,
-                                    _name: "unallocated".into(),
-                                    start_mib: e,
-                                    end_mib: p.end_mib,
-                                    size_bytes: (((p.end_mib - e) * 1024.0 * 1024.0) as u64),
-                                    fs: String::new(),
-                                    label: String::new(),
-                                    flags: vec![],
-                                    mounted: vec![],
-                                    partlabel: String::new(),
-                                });
-                            }
-                            // skip original; note fs/label moved
-                        } else {
-                            new_parts.push(p);
-                        }
-                    }
-                    parts = new_parts;
-                    continue;
+                    parts.push(Partition {
+                        kind: "partition".into(),
+                        num: Some(num),
+                        path: Some(part_path_for(&disk.path, num)),
+                        _name: String::new(),
+                        start_mib: s,
+                        end_mib: e,
+                        size_bytes: ((e - s) * 1024.0 * 1024.0).max(0.0) as u64,
+                        fs: op
+                            .details
+                            .get("fs")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        label: op
+                            .details
+                            .get("label")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        flags: vec![],
+                        mounted: vec![],
+                        partlabel: String::new(),
+                    });
                 }
                 _ => {}
             }
         }
-        parts.sort_by(|a, b| {
-            a.start_mib
-                .partial_cmp(&b.start_mib)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        parts.sort_by(|a, b| a.start_mib.total_cmp(&b.start_mib));
+        let total_mib = mib(disk.size_bytes);
+        let mut free = Vec::new();
+        let mut cursor = 0.0_f64;
+        for p in &parts {
+            if p.start_mib > cursor + 1.0 {
+                free.push(free_piece(cursor, p.start_mib.min(total_mib)));
+            }
+            cursor = cursor.max(p.end_mib);
+        }
+        if total_mib > cursor + 1.0 {
+            free.push(free_piece(cursor, total_mib));
+        }
+        parts.extend(free);
+        parts.sort_by(|a, b| a.start_mib.total_cmp(&b.start_mib));
         parts
     }
 }
@@ -625,7 +605,7 @@ fn color_for(fs: &str, pending: bool) -> &'static str {
         "fat32" | "vfat" => "#9cc8ff",
         "exfat" => "#7bb6e8",
         "linux-swap" | "swap" => "#c98b7c",
-        "free" => "#333a32",
+        "free" => "#4f594d",
         _ => "#5a8f6b",
     }
 }
@@ -647,18 +627,39 @@ fn diagram_items(app: &App, disk: &Disk) -> Vec<Value> {
             }
         }
     }
-    app.apply_pending_view(disk).into_iter().map(|p| {
-        let (label,color,value) = if p.kind=="free" {
-            ("free".to_string(), color_for("free",false).to_string(), target_value(&p))
-        } else {
-            let fs = if p.fs.is_empty() {"?".to_string()} else {p.fs.clone()};
-            let label = format!("{} {} {}", p.num.unwrap_or(0), fs, human(p.size_bytes));
-            let pending = p.num.map(|n| pending_nums.contains(&n)).unwrap_or(false);
-            let color = color_for(&p.fs, pending).to_string();
-            (label,color,target_value(&p))
-        };
-        json!({"label":label,"size": (p.size_bytes as f64 / (1024.0*1024.0)).max(0.5), "color":color, "value":value})
-    }).collect()
+    let mut view = app.apply_pending_view(disk);
+    if view.is_empty() {
+        // ratl rejects an empty shape_graph; show the whole disk as free.
+        view.push(free_piece(0.0, mib(disk.size_bytes).max(1.0)));
+    }
+    let free_color = color_for("free", false).to_string();
+    view.into_iter()
+        .map(|p| {
+            let (label, color, value) = if p.kind == "free" {
+                (
+                    format!("free {}", human(p.size_bytes)),
+                    free_color.clone(),
+                    target_value(&p),
+                )
+            } else {
+                let fs = if p.fs.is_empty() {
+                    "?".to_string()
+                } else {
+                    p.fs.clone()
+                };
+                let label = format!("{} {} {}", p.num.unwrap_or(0), fs, human(p.size_bytes));
+                let pending = p.num.map(|n| pending_nums.contains(&n)).unwrap_or(false);
+                let color = color_for(&p.fs, pending).to_string();
+                (label, color, target_value(&p))
+            };
+            json!({
+                "label": label,
+                "size": (p.size_bytes as f64 / (1024.0 * 1024.0)).max(0.5),
+                "color": color,
+                "value": value,
+            })
+        })
+        .collect()
 }
 
 fn partition_table(app: &App, disk: &Disk) -> (String, Vec<Value>) {
@@ -2272,6 +2273,14 @@ mod tests {
                 "92%",
             ),
             confirm_dialog("Apply all operations", "Continue?", "Apply", true),
+            // empty disk: ratl rejects an empty shape_graph, so a free piece must exist
+            main_dialog(
+                &App::default(),
+                &Disk {
+                    parts: vec![],
+                    ..sample_disk()
+                },
+            ),
         ];
         for dialog in dialogs {
             let yaml = serde_json::to_string(&dialog).unwrap();
@@ -2289,5 +2298,52 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn free_space_is_a_graph_piece() {
+        let disk = sample_disk();
+        let mut app = App::default();
+        let items = diagram_items(&app, &disk);
+        let free: Vec<&Value> = items
+            .iter()
+            .filter(|i| {
+                i.get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .starts_with("free:")
+            })
+            .collect();
+        assert_eq!(free.len(), 1);
+        assert!(free[0]["label"].as_str().unwrap().starts_with("free "));
+
+        // deleting a partition creates a new free piece covering its old span
+        app.pending.push(Op {
+            kind: "delete".into(),
+            desc: "Delete /dev/nvme0n1p1".into(),
+            device: disk.path.clone(),
+            details: json!({"number": 1, "path": "/dev/nvme0n1p1"}),
+        });
+        let items = diagram_items(&app, &disk);
+        let free: Vec<&Value> = items
+            .iter()
+            .filter(|i| {
+                i.get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .starts_with("free:")
+            })
+            .collect();
+        assert_eq!(free.len(), 1);
+        assert_eq!(free[0]["value"], "free:0.00:1024.00");
+
+        // fully allocated or unreadable disk still yields at least one piece
+        let empty = Disk {
+            parts: vec![],
+            ..sample_disk()
+        };
+        let items = diagram_items(&App::default(), &empty);
+        assert_eq!(items.len(), 1);
+        assert!(items[0]["label"].as_str().unwrap().starts_with("free "));
     }
 }
