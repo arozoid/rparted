@@ -339,13 +339,16 @@ fn ratl_run(mut dialog: Value) -> Option<Value> {
         obj.entry("gap".to_string()).or_insert(json!(0));
         obj.entry("padding".to_string()).or_insert(json!(0));
     }
-    let yaml = serde_json::to_string(&dialog).ok()?; // ratl accepts yaml/json-compatible via --yaml? actually --yaml takes yaml; but our python passed json.dump as yaml string - ratl parses yaml and JSON is valid YAML.
+    let json = serde_json::to_vec(&dialog).ok()?;
     let mut cmd = Command::new(ratl_bin());
-    cmd.arg("--yaml")
-        .arg(yaml)
+    cmd.arg("--json")
+        .arg("-")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    let out = cmd.output().ok()?;
+    let mut child = cmd.spawn().ok()?;
+    child.stdin.take()?.write_all(&json).ok()?;
+    let out = child.wait_with_output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() {
         return None;
@@ -662,7 +665,7 @@ fn diagram_items(app: &App, disk: &Disk) -> Vec<Value> {
         .collect()
 }
 
-fn partition_table(app: &App, disk: &Disk) -> (String, Vec<Value>) {
+fn partition_table(app: &App, disk: &Disk) -> (Vec<Value>, Vec<String>) {
     let rows: Vec<(String, String, String, String, String, String, String)> = app
         .apply_pending_view(disk)
         .into_iter()
@@ -703,51 +706,16 @@ fn partition_table(app: &App, disk: &Disk) -> (String, Vec<Value>) {
         .collect();
     if rows.is_empty() {
         return (
-            "".into(),
-            vec![json!({"label":"(no partitions)","value":"none"})],
+            vec![json!({"cells":["-","(no partitions)","-","-","-",""],"value":"none"})],
+            vec!["none".into()],
         );
     }
-    let wn = rows.iter().map(|r| r.0.len()).max().unwrap_or(1).max(1);
-    let wp = rows.iter().map(|r| r.1.len()).max().unwrap_or(4).max(4);
-    let wf = rows.iter().map(|r| r.2.len()).max().unwrap_or(2).max(2);
-    let ws = rows.iter().map(|r| r.3.len()).max().unwrap_or(4).max(4);
-    let wl = rows.iter().map(|r| r.4.len()).max().unwrap_or(10).max(10);
-    let header = format!(
-        "{:>wn$}  {:<wp$}  {:<wf$}  {:>ws$}  {:<wl$}  Flags",
-        "#",
-        "Path",
-        "FS",
-        "Size",
-        "Name/Label",
-        wn = wn,
-        wp = wp,
-        wf = wf,
-        ws = ws,
-        wl = wl
-    );
-    let opts = rows
+    let values = rows.iter().map(|r| r.6.clone()).collect();
+    let table_rows = rows
         .into_iter()
-        .map(|r| {
-            let label = format!(
-                "{:>wn$}  {:<wp$}  {:<wf$}  {:>ws$}  {:<wl$}  {}",
-                r.0,
-                r.1,
-                r.2,
-                r.3,
-                r.4,
-                r.5,
-                wn = wn,
-                wp = wp,
-                wf = wf,
-                ws = ws,
-                wl = wl
-            )
-            .trim_end()
-            .to_string();
-            json!({"label":label,"value":r.6})
-        })
+        .map(|r| json!({"cells":[r.0,r.1,r.2,r.3,r.4,r.5],"value":r.6}))
         .collect();
-    (header, opts)
+    (table_rows, values)
 }
 
 fn header_line(disk: &Disk, pending_count: usize) -> String {
@@ -771,11 +739,11 @@ fn header_line(disk: &Disk, pending_count: usize) -> String {
 }
 
 fn main_dialog(app: &App, disk: &Disk) -> Value {
-    let (table_header, opts) = partition_table(app, disk);
+    let (table_rows, row_values) = partition_table(app, disk);
     let mut selected = 0usize;
     if let Some(sel) = &app.selected_value {
-        for (i, o) in opts.iter().enumerate() {
-            if o.get("value").and_then(|x| x.as_str()) == Some(sel.as_str()) {
+        for (i, value) in row_values.iter().enumerate() {
+            if value == sel {
                 selected = i;
                 break;
             }
@@ -811,8 +779,7 @@ fn main_dialog(app: &App, disk: &Disk) -> Value {
             {"type":"label","text": header_line(disk, pending.len())},
             {"type":"shape_graph","id":"map","height":2,"legend":false,"items": diagram_items(app,disk)},
             {"type":"separator"},
-            {"type":"label","text":table_header,"style":{"dim":true}},
-            {"type":"select","id":"part","navigation":"options","options":opts,"selected":selected},
+            {"type":"table","id":"part","headers":["#","Path","FS","Size","Name/Label","Flags"],"rows":table_rows,"selected":selected,"height":8,"align":["right","left","left","right","left","left"],"border":"plain","borders":"horizontal","padding":{"left":1,"right":1}},
             {"type":"label","text":pending_text,"style":{"dim":true}}
         ],
         "buttons":[
@@ -940,46 +907,8 @@ fn show_queue(app: &App, disk: &Disk) {
     message("Pending operations", &lines.join("\n"), "92%");
 }
 
-fn queue_op(app: &mut App, disk: &Disk, op: Op) {
-    let desc = op.desc.clone();
+fn queue_op(app: &mut App, _disk: &Disk, op: Op) {
     app.pending.push(op);
-    // preview
-    let mut lines = vec![format!("Queued: {desc}"), "".into()];
-    lines.push("Pending queue:".into());
-    let ops = app.ops_for(&disk.path);
-    for (i, o) in ops.iter().enumerate() {
-        lines.push(format!("  {}. {}", i + 1, o.desc));
-    }
-    lines.push("".into());
-    lines.push("Resulting layout (preview):".into());
-    for p in app.apply_pending_view(disk) {
-        if p.kind == "free" {
-            lines.push(format!(
-                "  -  free            {:>10}  {:.1}-{:.1} MiB",
-                human(p.size_bytes),
-                p.start_mib,
-                p.end_mib
-            ));
-        } else {
-            lines.push(
-                format!(
-                    "  {:>2} {:<16} {:<8} {:>10}  {}",
-                    p.num.unwrap_or(0),
-                    p.path.clone().unwrap_or_else(|| "(new)".into()),
-                    if p.fs.is_empty() { "-" } else { &p.fs },
-                    human(p.size_bytes),
-                    if p.label.is_empty() {
-                        &p.partlabel
-                    } else {
-                        &p.label
-                    }
-                )
-                .trim_end()
-                .to_string(),
-            );
-        }
-    }
-    message("Queued operation", &lines.join("\n"), "92%");
 }
 
 fn action_info(_app: &App, disk: &Disk, target: (&str, &Value)) {
@@ -1146,7 +1075,7 @@ fn action_new(app: &mut App, disk: &Disk, target: (&str, &Value)) {
             fs, p_start, p_end, disk.path
         ),
         device: disk.path.clone(),
-        details: json!({"start_mib":p_start,"end_mib":p_end,"fs":fs,"label":label,"preview_number":next_num}),
+        details: json!({"start_mib":p_start,"end_mib":p_end,"fs":fs,"label":label,"pttype":disk.pttype,"preview_number":next_num}),
     };
     queue_op(app, disk, op);
 }
@@ -1196,7 +1125,7 @@ fn action_delete(app: &mut App, disk: &Disk, target: (&str, &Value)) {
             kind: "delete".into(),
             desc: format!("Delete partition {}", p.path.clone().unwrap_or_default()),
             device: disk.path.clone(),
-            details: json!({"number":num,"path":p.path}),
+            details: json!({"number":num,"path":p.path,"start_mib":p.start_mib,"end_mib":p.end_mib}),
         },
     );
 }
@@ -1745,18 +1674,54 @@ fn apply_one(op: &Op) -> (i32, String) {
             )
         }
         "delete" => {
-            let n = op
+            let requested = op
                 .details
                 .get("number")
                 .and_then(|x| x.as_u64())
-                .unwrap_or(0);
+                .unwrap_or(0) as u32;
+            let number = if let (Some(start), Some(end)) = (
+                op.details.get("start_mib").and_then(|x| x.as_f64()),
+                op.details.get("end_mib").and_then(|x| x.as_f64()),
+            ) {
+                match parse_parted(&op.device) {
+                    Ok(current) => current
+                        .parts
+                        .iter()
+                        .filter(|p| p.kind == "partition")
+                        .find(|p| {
+                            // parted machine output rounds MiB coordinates; keep
+                            // the tolerance above its display precision while
+                            // still requiring both boundaries to identify a row.
+                            (p.start_mib - start).abs() <= 0.05
+                                && (p.end_mib - end).abs() <= 0.05
+                        })
+                        .and_then(|p| p.num)
+                        .unwrap_or(0),
+                    Err(error) => {
+                        return (
+                            1,
+                            format!("Could not refresh partition table before deletion: {error}"),
+                        );
+                    }
+                }
+            } else {
+                requested
+            };
+            if number == 0 {
+                return (
+                    1,
+                    format!(
+                        "Partition #{requested} was not found at its queued start/end; refusing to delete a different partition."
+                    ),
+                );
+            }
             run_cmd(
                 &[
                     "parted".into(),
                     "-s".into(),
                     op.device.clone(),
                     "rm".into(),
-                    n.to_string(),
+                    number.to_string(),
                 ],
                 true,
                 None,
@@ -1868,6 +1833,16 @@ fn apply_one(op: &Op) -> (i32, String) {
                     .and_then(|x| x.as_f64())
                     .unwrap_or(2.0)
             );
+            let pttype = op
+                .details
+                .get("pttype")
+                .and_then(|x| x.as_str())
+                .unwrap_or("gpt");
+            let label = op
+                .details
+                .get("label")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
             let mut cmd = vec![
                 "parted".into(),
                 "-s".into(),
@@ -1875,8 +1850,15 @@ fn apply_one(op: &Op) -> (i32, String) {
                 "optimal".into(),
                 op.device.clone(),
                 "mkpart".into(),
-                "primary".into(),
             ];
+            if pttype.eq_ignore_ascii_case("msdos") || pttype.eq_ignore_ascii_case("dvh") {
+                cmd.push("primary".into());
+            } else if pttype.eq_ignore_ascii_case("gpt") {
+                // GNU Parted requires a name for GPT partitions. Use a stable
+                // default when the user did not enter one; a queued `name`
+                // operation can still rename it later.
+                cmd.push(if label.is_empty() { "Partition" } else { label }.into());
+            }
             if !parted_fs.is_empty() {
                 cmd.push(parted_fs.into());
             }
@@ -2283,14 +2265,19 @@ mod tests {
             ),
         ];
         for dialog in dialogs {
-            let yaml = serde_json::to_string(&dialog).unwrap();
-            let out = match Command::new(ratl_bin())
-                .args(["--validate", "--yaml", &yaml])
-                .output()
+            let json = serde_json::to_vec(&dialog).unwrap();
+            let mut child = match Command::new(ratl_bin())
+                .args(["--validate", "--json", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
             {
-                Ok(o) => o,
+                Ok(child) => child,
                 Err(_) => return, // ratl not installed; skip non-interactive schema check
             };
+            child.stdin.take().unwrap().write_all(&json).unwrap();
+            let out = child.wait_with_output().unwrap();
             eprintln!("{}", String::from_utf8_lossy(&out.stdout).trim());
             assert!(
                 out.status.success(),
