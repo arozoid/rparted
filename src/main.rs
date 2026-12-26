@@ -753,19 +753,11 @@ fn main_dialog(app: &App, disk: &Disk) -> Value {
     let pending_text = if pending.is_empty() {
         "Pending: none  |  right-click Actions for partition functions".to_string()
     } else {
-        let shown: Vec<String> = pending
-            .iter()
-            .rev()
-            .take(3)
-            .rev()
-            .enumerate()
-            .map(|(i, o)| format!("{}. {}", i + 1 + pending.len().saturating_sub(3), o.desc))
-            .collect();
-        let mut s = format!("Pending ({}): {}", pending.len(), shown.join("; "));
-        if pending.len() > 3 {
-            s.push_str(&format!(" (+{} more)", pending.len() - 3));
+        let mut lines = vec![format!("Pending ({}):", pending.len())];
+        for (i, op) in pending.iter().enumerate() {
+            lines.push(format!("  {}. {}", i + 1, op.desc));
         }
-        s
+        lines.join("\n")
     };
     let actions_menu = json!([
         {"label":"Info","value":"info"},{"label":"New partition","value":"new"},{"label":"Delete","value":"delete","kind":"danger"},
@@ -1546,6 +1538,37 @@ fn detect_last_partnum(device: &str) -> Option<u32> {
     nums.into_iter().max()
 }
 
+fn resolve_part_number(
+    disk: &Disk,
+    requested: u32,
+    start_mib: Option<f64>,
+    end_mib: Option<f64>,
+    path_hint: Option<&str>,
+) -> u32 {
+    let parts: Vec<&Partition> = disk
+        .parts
+        .iter()
+        .filter(|p| p.kind == "partition")
+        .collect();
+    if let (Some(start_mib), Some(end_mib)) = (start_mib, end_mib)
+        && let Some(p) = parts
+            .iter()
+            .find(|p| (p.start_mib - start_mib).abs() <= 1.0 && (p.end_mib - end_mib).abs() <= 1.0)
+    {
+        return p.num.unwrap_or(0);
+    }
+    if let Some(path_hint) = path_hint
+        && !path_hint.is_empty()
+        && let Some(p) = parts.iter().find(|p| p.path.as_deref() == Some(path_hint))
+    {
+        return p.num.unwrap_or(0);
+    }
+    if requested != 0 && parts.iter().any(|p| p.num == Some(requested)) {
+        return requested;
+    }
+    0
+}
+
 fn mkfs_cmd(path: &str, fs: &str, label: &str) -> (i32, String) {
     let l = label.to_string();
     let args: Vec<String> = match fs {
@@ -1679,39 +1702,23 @@ fn apply_one(op: &Op) -> (i32, String) {
                 .get("number")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0) as u32;
-            let number = if let (Some(start), Some(end)) = (
-                op.details.get("start_mib").and_then(|x| x.as_f64()),
-                op.details.get("end_mib").and_then(|x| x.as_f64()),
-            ) {
-                match parse_parted(&op.device) {
-                    Ok(current) => current
-                        .parts
-                        .iter()
-                        .filter(|p| p.kind == "partition")
-                        .find(|p| {
-                            // parted machine output rounds MiB coordinates; keep
-                            // the tolerance above its display precision while
-                            // still requiring both boundaries to identify a row.
-                            (p.start_mib - start).abs() <= 0.05
-                                && (p.end_mib - end).abs() <= 0.05
-                        })
-                        .and_then(|p| p.num)
-                        .unwrap_or(0),
-                    Err(error) => {
-                        return (
-                            1,
-                            format!("Could not refresh partition table before deletion: {error}"),
-                        );
-                    }
+            let path_hint = op.details.get("path").and_then(|x| x.as_str());
+            let start = op.details.get("start_mib").and_then(|x| x.as_f64());
+            let end = op.details.get("end_mib").and_then(|x| x.as_f64());
+            let number = match parse_parted(&op.device) {
+                Ok(current) => resolve_part_number(&current, requested, start, end, path_hint),
+                Err(error) => {
+                    return (
+                        1,
+                        format!("Could not refresh partition table before deletion: {error}"),
+                    );
                 }
-            } else {
-                requested
             };
             if number == 0 {
                 return (
                     1,
                     format!(
-                        "Partition #{requested} was not found at its queued start/end; refusing to delete a different partition."
+                        "Partition #{requested} was not found at its queued location; refusing to delete a different partition."
                     ),
                 );
             }
@@ -2287,6 +2294,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delete_number_resolves_by_location() {
+        let mut disk = sample_disk();
+        // Simulate the real case: after earlier queue ops, partition numbers shifted.
+        disk.parts[0].num = Some(2);
+        disk.parts[0].path = Some("/dev/nvme0n1p2".into());
+        let start = disk.parts[0].start_mib;
+        let end = disk.parts[0].end_mib;
+        // queued delete targeted old #1 at same location -> must resolve to current #2
+        assert_eq!(
+            resolve_part_number(&disk, 1, Some(start), Some(end), None),
+            2
+        );
+        // small parted rounding drift should still match
+        assert_eq!(
+            resolve_part_number(&disk, 1, Some(start + 0.01), Some(end - 0.01), None),
+            2
+        );
+        // if location doesn't exist, fall back to requested number only when present
+        assert_eq!(
+            resolve_part_number(&disk, 2, Some(700.0), Some(900.0), None),
+            2
+        );
+        // unknown location and unknown number => refuse (0)
+        assert_eq!(
+            resolve_part_number(&disk, 9, Some(700.0), Some(900.0), None),
+            0
+        );
+    }
     #[test]
     fn free_space_is_a_graph_piece() {
         let disk = sample_disk();

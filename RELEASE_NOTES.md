@@ -1,5 +1,18 @@
 # Releases
 
+`$ rparted v0.1.2`
+
+this release makes queued deletions apply reliably when partition numbers shift and shows pending operations as a clear list.
+
+features:
+- pending queue and queue preview display each operation on its own line
+
+fixes:
+- queued delete resolves the target partition by original location, device path, or current number, so shifted partition numbers do not block apply
+- queued operations apply in order against the refreshed device state
+
+https://github.com/arozoid/rparted/compare/v0.1.1...v0.1.2
+
 `$ rparted v0.1.1`
 
 this release fixes partition creation for GPT and DOS partition tables, makes queued deletions resilient to partition number changes, and improves the partition list layout.
