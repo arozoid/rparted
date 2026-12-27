@@ -17,7 +17,7 @@ It is a Rust port of the `rparted` script from [`rstl.sway`](https://github.com/
 ## Requirements
 
 - Linux
-- [`ratl`](https://github.com/arozoid/ratl) in `PATH` (or set `RATL=/path/to/ratl`)
+- [`ratl`](https://github.com/arozoid/ratl) >= 1.7.0 in `PATH` (or set `RATL=/path/to/ratl`)
 - `parted` and `lsblk`
 - Root privileges for real device operations (`sudo` is used automatically when not root)
 - Optional filesystem tools depending on the operation (`mkfs.ext4`, `mkfs.btrfs`, `mkfs.xfs`, `mkfs.vfat`, `ntfsresize`, ...)

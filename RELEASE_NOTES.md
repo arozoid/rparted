@@ -1,5 +1,16 @@
 # Releases
 
+`$ rparted v0.1.3`
+
+this release uses ratl's explicit button outcome fields so dialogs respect cancel and dropdown choices without parsing button names.
+
+fixes:
+- canceling or closing partition action dialogs no longer queues operations
+- quit and disk-selection dialogs honor `button_action` and `button_id`, including escape/cancel outcomes
+- main screen dispatches dropdown items from `menu_item` and uses `button_id`/`button_action`, with fallback for older ratl releases
+
+https://github.com/arozoid/rparted/compare/v0.1.2...v0.1.3
+
 `$ rparted v0.1.2`
 
 this release makes queued deletions apply reliably when partition numbers shift and shows pending operations as a clear list.

@@ -356,6 +356,38 @@ fn ratl_run(mut dialog: Value) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// Declared id (or label fallback) of the button that finished the dialog.
+fn outcome_button_id(r: &Value) -> String {
+    r.get("button_id")
+        .or_else(|| r.get("button"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Action that finished the dialog, preferring ratl's explicit button_action.
+fn outcome_action(r: &Value) -> String {
+    r.get("button_action")
+        .or_else(|| r.get("action"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Value of a dropdown menu item, with a fallback for the legacy `__menu:` name.
+fn outcome_menu_item(r: &Value) -> Option<String> {
+    if let Some(item) = r.get("menu_item").and_then(|x| x.as_str()) {
+        return Some(item.to_string());
+    }
+    let button = r.get("button").and_then(|x| x.as_str())?;
+    let rest = button.strip_prefix("__menu:")?;
+    rest.split_once(':').map(|(_, item)| item.to_owned())
+}
+
+fn outcome_submitted(r: &Value) -> bool {
+    outcome_action(r) == "submit"
+}
+
 fn message_dialog(title: &str, text: &str, width: &str) -> Value {
     json!({"title":title,"width":width,"min_width":48,"max_width":120,"padding":0,
         "children":[{"type":"label","text":text}],
@@ -370,9 +402,10 @@ fn confirm_dialog(title: &str, text: &str, ok_label: &str, danger: bool) -> Valu
         "buttons":[{"id":"cancel","label":"Cancel","action":"cancel"},{"id":"ok","label":ok_label,"action":"submit","kind": if danger {"danger"} else {"primary"}}]})
 }
 fn confirm(title: &str, text: &str, ok_label: &str, danger: bool) -> bool {
-    let r = ratl_run(confirm_dialog(title, text, ok_label, danger));
-    r.and_then(|v| v.get("button").and_then(|b| b.as_str()).map(|s| s == "ok"))
-        .unwrap_or(false)
+    let Some(r) = ratl_run(confirm_dialog(title, text, ok_label, danger)) else {
+        return false;
+    };
+    outcome_submitted(&r) && outcome_button_id(&r) == "ok"
 }
 
 fn list_disks() -> Vec<Value> {
@@ -844,9 +877,12 @@ fn select_disk(app: &mut App) -> Option<String> {
             {"type":"select","id":"disk","navigation":"options","options":options,"selected":selected}],
         "buttons":[{"id":"cancel","label":"Quit","action":"cancel"},{"id":"refresh","label":"Refresh","action":"submit"},{"id":"ok","label":"Open","action":"submit","kind":"primary"}]}),
     )?;
-    let btn = r.get("button").and_then(|x| x.as_str()).unwrap_or("");
+    let btn = outcome_button_id(&r);
     if btn == "refresh" {
         return select_disk(app);
+    }
+    if outcome_action(&r) != "submit" {
+        return None;
     }
     let v = r
         .get("values")
@@ -1013,6 +1049,9 @@ fn action_new(app: &mut App, disk: &Disk, target: (&str, &Value)) {
         Some(v) => v,
         None => return,
     };
+    if !outcome_submitted(&r) {
+        return;
+    }
     let vals = r.get("values").cloned().unwrap_or(json!({}));
     let before = vals
         .get("start")
@@ -1169,6 +1208,9 @@ fn action_format(app: &mut App, disk: &Disk, target: (&str, &Value)) {
         Some(v) => v,
         None => return,
     };
+    if !outcome_submitted(&r) {
+        return;
+    }
     let vals = r.get("values").cloned().unwrap_or(json!({}));
     let fs = vals
         .get("fs")
@@ -1229,6 +1271,9 @@ fn action_resize(app: &mut App, disk: &Disk, target: (&str, &Value)) {
         Some(v) => v,
         None => return,
     };
+    if !outcome_submitted(&r) {
+        return;
+    }
     let vals = r.get("values").cloned().unwrap_or(json!({}));
     let start = vals
         .get("start")
@@ -1296,6 +1341,9 @@ fn action_flags(app: &mut App, disk: &Disk) {
         Some(v) => v,
         None => return,
     };
+    if !outcome_submitted(&r) {
+        return;
+    }
     let vals = r.get("values").cloned().unwrap_or(json!({}));
     let num = vals
         .get("part")
@@ -1355,6 +1403,9 @@ fn action_label(app: &mut App, disk: &Disk) {
         Some(v) => v,
         None => return,
     };
+    if !outcome_submitted(&r) {
+        return;
+    }
     let vals = r.get("values").cloned().unwrap_or(json!({}));
     let num = vals
         .get("part")
@@ -2068,37 +2119,33 @@ fn main() -> Result<()> {
             Some(v) => v,
             None => return Ok(()),
         };
-        let mut btn = r
-            .get("button")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        let target = selected_target(&r);
-        let target_ref = (target.0.as_str(), &target.1);
-        if btn.starts_with("__graph:map:") {
-            app.selected_value = Some(btn.splitn(3, ':').nth(2).unwrap_or("").to_string());
+        if let Some(raw) = r.get("button").and_then(|x| x.as_str())
+            && raw.starts_with("__graph:map:")
+        {
+            app.selected_value = Some(raw.splitn(3, ':').nth(2).unwrap_or("").to_string());
             continue;
         }
-        if btn.starts_with("__menu:actions:") {
-            btn = btn.splitn(3, ':').nth(2).unwrap_or("").to_string();
+        let action = outcome_action(&r);
+        let mut btn = outcome_menu_item(&r).unwrap_or_else(|| outcome_button_id(&r));
+        let target = selected_target(&r);
+        let target_ref = (target.0.as_str(), &target.1);
+        if btn == "quit" || action == "cancel" {
+            if !app.ops_for(&disk.path).is_empty()
+                && !confirm(
+                    "Quit",
+                    "There are pending operations. Quit without applying?",
+                    "Quit",
+                    true,
+                )
+            {
+                continue;
+            }
+            return Ok(());
         }
         if btn.is_empty() || btn == "actions" {
             btn = "info".into();
         }
         match btn.as_str() {
-            "quit" => {
-                if !app.ops_for(&disk.path).is_empty()
-                    && !confirm(
-                        "Quit",
-                        "There are pending operations. Quit without applying?",
-                        "Quit",
-                        true,
-                    )
-                {
-                    continue;
-                }
-                return Ok(());
-            }
             "device" => {
                 if let Some(n) = select_disk(&mut app) {
                     app.disk_path = Some(n);
@@ -2368,5 +2415,36 @@ mod tests {
         let items = diagram_items(&App::default(), &empty);
         assert_eq!(items.len(), 1);
         assert!(items[0]["label"].as_str().unwrap().starts_with("free "));
+    }
+
+    #[test]
+    fn outcome_helpers_prefer_explicit_button_fields() {
+        let outcome = json!({
+            "action": "submit",
+            "button": "__menu:actions:new",
+            "button_id": "actions",
+            "button_action": "submit",
+            "menu_item": "new",
+            "values": {}
+        });
+        assert_eq!(outcome_button_id(&outcome), "actions");
+        assert_eq!(outcome_action(&outcome), "submit");
+        assert_eq!(outcome_menu_item(&outcome).as_deref(), Some("new"));
+        assert!(outcome_submitted(&outcome));
+
+        let canceled = json!({
+            "action": "cancel",
+            "button": "cancel",
+            "button_id": "cancel",
+            "button_action": "cancel",
+            "values": {}
+        });
+        assert_eq!(outcome_button_id(&canceled), "cancel");
+        assert_eq!(outcome_action(&canceled), "cancel");
+        assert!(!outcome_submitted(&canceled));
+
+        let legacy = json!({"action": "submit", "button": "__menu:actions:queue"});
+        assert_eq!(outcome_menu_item(&legacy).as_deref(), Some("queue"));
+        assert_eq!(outcome_action(&legacy), "submit");
     }
 }
