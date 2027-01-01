@@ -1,6 +1,6 @@
 [package]
 name = "rparted"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "ratl-based partition manager TUI (GParted-like) built in Rust"
 license = "MIT"
